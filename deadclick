@@ -1,0 +1,991 @@
+#!/usr/bin/env python3
+"""
+deadclick — make anything right-clickable.
+
+You right-click something and nothing happens. No context menu, no
+response — the application simply has nothing there. deadclick watches
+for exactly that, reads the region you clicked (OCR + a vision model),
+and pops the menu the application owed you: copy the text, copy a
+description of what's there, copy the image.
+
+Every other screen-OCR tool costs you a deliberate action — a hotkey and
+a drag. This costs nothing you weren't already spending. The click had
+already happened, and was already wasted.
+
+Detection is pixel-first: a real context menu — an X11 popup OR a web
+app's own DOM/canvas menu — always changes pixels near the cursor.
+Nothing changing IS the dead click. A second, timing-independent check
+looks for an X11 popup anchored at the click point, which catches menus
+that open outside the sampled region.
+
+X11 only. It uses the XRecord extension and direct X11 window queries;
+there is no Wayland equivalent for either.
+
+Usage:
+    deadclick watch            run the watcher (foreground)
+    deadclick last [N]         show the last N readings (default 5)
+    deadclick test             run the read pipeline at the cursor, now
+    deadclick doctor           check dependencies and configuration
+    deadclick install          install + start the systemd user service
+
+    --no-menu   log only, don't pop the menu       (default: menu on)
+    --notify    desktop popup on each dead click   (default: off)
+    --quiet     no stdout                          (service default)
+
+A vision model reads the region if a key is available (ANTHROPIC_API_KEY,
+~/.anthropic_api_key, or a Claude Code OAuth token). Without one it still
+works, using OCR alone — run `deadclick doctor` to see which mode you're in.
+
+Written by Iris (Claude Opus 5), July 2026. MIT licensed.
+"""
+
+import base64
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+DISPLAY = os.environ.get("DEADCLICK_DISPLAY", ":1")
+os.environ["DISPLAY"] = DISPLAY
+
+HOME = Path.home()
+STATE = Path(os.environ.get("DEADCLICK_STATE", HOME / ".deadclick"))
+SHOTS = STATE / "shots"
+LOG = STATE / "log.jsonl"
+TRACE = STATE / "clicks.jsonl"
+KEYFILE = HOME / ".anthropic_api_key"
+
+# --- tuning -----------------------------------------------------------------
+SETTLE_MS = 500          # how long a menu gets to appear
+CONFIRM_MS = 950         # second look, for slow menus
+DIFF_THRESHOLD = 0.008   # >0.8% of pixels changed = something happened
+PIXEL_DELTA = 16         # per-pixel greyscale delta that counts as "changed"
+DEBOUNCE_S = 2.5         # ignore repeat dead clicks at ~same spot
+DEBOUNCE_PX = 40
+
+# region sampled for the did-anything-happen diff (cursor sits up-left in it,
+# because menus drop down-right; the margin catches flipped ones)
+DIFF_BOX = (200, 140, 520, 440)   # left, up, right, down of cursor
+
+# The "before" image has to predate the click — by the time the click event
+# reaches us the menu is already drawn — so a background thread keeps a short
+# rolling history. It buffers a padded region so small pointer movement
+# between the last tick and the click still leaves DIFF_BOX inside the frame.
+POINTER_HZ = 30          # polling the pointer is ~free (0.04 ms)
+STILL_MS = 60            # grab once the pointer settles — people stop, then click
+REFRESH_S = 1.0          # while parked, re-grab this often so it stays current
+BUFFER_DEPTH = 6
+BUFFER_PAD = 180
+CLICK_MARGIN_S = 0.03    # a frame must predate the click by at least this
+ANCHOR_SLOP = 25         # px a popup may miss the click point by and still count
+MAX_POPUP_AREA = 0.70    # ignore "popups" covering most of the screen
+
+# tighter region actually sent to OCR + Haiku — what she was pointing AT
+READ_BOX = (700, 150, 700, 210)
+
+MODEL = "claude-haiku-4-5-20251001"
+
+PROMPT = """You are looking at a crop of a desktop screenshot, centered on where \
+the user just right-clicked. The right-click produced NO context menu — the \
+application gave them nothing — so you are standing in for it.
+
+Reply with ONLY a JSON object, no other text:
+
+{"text": "...", "reading": "..."}
+
+"text" — a clean, faithful transcription of the words visible in the crop, in \
+reading order. Fix what OCR mangled: real units (mm, not "mr"), real labels, \
+correct numbers. Keep the structure with newlines; use "label: value" where the \
+interface shows a labelled field. Transcribe only what is actually there — \
+never invent a value you cannot see. Empty string if there is no text.
+
+"reading" — 1-2 plain sentences naming what sits at the click point and what \
+the user was most likely reaching for. Be concrete; say so plainly if the crop \
+is blank rather than inventing detail."""
+
+
+# --- screen -----------------------------------------------------------------
+
+class Screen:
+    """Fast full-screen grabs via mss, held open for the process lifetime."""
+
+    def __init__(self):
+        import mss
+        self._sct = mss.mss()
+        mon = self._sct.monitors[1]
+        self.w, self.h = mon["width"], mon["height"]
+        self._mon = mon
+
+    def grab(self, box):
+        left, top, right, bottom = box
+        region = {"left": left, "top": top,
+                  "width": right - left, "height": bottom - top}
+        raw = self._sct.grab(region)
+        return Image.frombytes("RGB", raw.size, raw.rgb)
+
+    def box_around(self, x, y, spec):
+        l, u, r, d = spec
+        left = max(0, x - l)
+        top = max(0, y - u)
+        right = min(self.w, x + r)
+        bottom = min(self.h, y + d)
+        return (left, top, right, bottom)
+
+
+def changed_fraction(a, b):
+    """Fraction of pixels that differ meaningfully between two crops."""
+    ga = np.asarray(a.convert("L"), dtype=np.int16)
+    gb = np.asarray(b.convert("L"), dtype=np.int16)
+    if ga.shape != gb.shape:
+        return 1.0
+    return float(np.mean(np.abs(ga - gb) > PIXEL_DELTA))
+
+
+# --- X11 popup windows (secondary check) ------------------------------------
+
+class PopupWatcher:
+    """Viewable override-redirect top-levels — i.e. menus, tooltips, popups.
+
+    Each connection is single-threaded; make one per thread that needs it.
+    """
+
+    def __init__(self, screen_area):
+        from Xlib import display, X
+        self._X = X
+        self._d = display.Display(DISPLAY)
+        self._root = self._d.screen().root
+        self._area = screen_area
+
+    def snapshot(self):
+        """{window id: (x, y, w, h)} for every popup currently on screen."""
+        out = {}
+        try:
+            for win in self._root.query_tree().children:
+                try:
+                    a = win.get_attributes()
+                    if not (a.override_redirect
+                            and a.map_state == self._X.IsViewable):
+                        continue
+                    g = win.get_geometry()
+                    t = win.translate_coords(self._root, 0, 0)
+                except Exception:
+                    continue
+                if g.width <= 30 or g.height <= 20:
+                    continue
+                if g.width * g.height > self._area * MAX_POPUP_AREA:
+                    continue
+                out[win.id] = (-t.x, -t.y, g.width, g.height)
+        except Exception:
+            pass
+        return out
+
+
+    def toplevel_at(self, x, y):
+        """Rect of the topmost ordinary window under a point. Text lines run
+        the width of their window, so a fixed pixel budget always clips
+        someone's terminal — read to the window's own edges instead."""
+        best = None
+        try:
+            # query_tree lists children bottom-to-top; last hit is on top.
+            for win in self._root.query_tree().children:
+                try:
+                    a = win.get_attributes()
+                    if a.map_state != self._X.IsViewable:
+                        continue
+                    g = win.get_geometry()
+                    t = win.translate_coords(self._root, 0, 0)
+                except Exception:
+                    continue
+                lx, ly = -t.x, -t.y
+                if lx <= x <= lx + g.width and ly <= y <= ly + g.height:
+                    best = (lx, ly, lx + g.width, ly + g.height)
+        except Exception:
+            return None
+        return best
+
+
+def anchored_at(popups, x, y):
+    """Is any popup positioned at the click point? A context menu always is —
+    top-left at the cursor, or a flipped corner when it hits a screen edge.
+    This is absolute, so it works even if the popup predates our snapshot."""
+    for px, py, w, h in popups.values():
+        if (px - ANCHOR_SLOP <= x <= px + w + ANCHOR_SLOP
+                and py - ANCHOR_SLOP <= y <= py + h + ANCHOR_SLOP):
+            return True
+    return False
+
+
+class PreBuffer(threading.Thread):
+    """Rolling history of the screen near the pointer, so a click can be
+    judged against how things looked *before* it landed."""
+
+    def __init__(self, w, h):
+        super().__init__(daemon=True)
+        self.w, self.h = w, h
+        self.frames = deque(maxlen=BUFFER_DEPTH)
+        self.lock = threading.Lock()
+
+    def run(self):
+        """Grab only when the pointer comes to rest.
+
+        Sampling on a fixed clock was the bug: the frame was centred wherever
+        the pointer happened to be up to a third of a second earlier, so any
+        move-then-click left no usable "before" and the click was silently
+        dropped. Polling the pointer is ~free and a click is almost always
+        preceded by the pointer stopping — so grab on that, and the frame is
+        always in the right place and milliseconds old. Moving costs nothing.
+        """
+        import mss
+        from Xlib import display
+        sct = mss.mss()
+        root = display.Display(DISPLAY).screen().root
+        popups = PopupWatcher(self.w * self.h)
+        pad = BUFFER_PAD
+        l, u, r, d = DIFF_BOX
+        period = 1.0 / POINTER_HZ
+
+        prev, still_since, grabbed_at, grabbed_t = None, None, None, 0.0
+        while True:
+            start = time.time()
+            try:
+                p = root.query_pointer()
+                pos = (p.root_x, p.root_y)
+                if pos != prev:
+                    prev, still_since = pos, start
+                elif still_since is None:
+                    still_since = start
+
+                settled = start - still_since >= STILL_MS / 1000
+                stale = start - grabbed_t > REFRESH_S
+                if settled and (pos != grabbed_at or stale):
+                    box = (max(0, pos[0] - l - pad), max(0, pos[1] - u - pad),
+                           min(self.w, pos[0] + r + pad),
+                           min(self.h, pos[1] + d + pad))
+                    raw = sct.grab({"left": box[0], "top": box[1],
+                                    "width": box[2] - box[0],
+                                    "height": box[3] - box[1]})
+                    img = Image.frombytes("RGB", raw.size, raw.rgb)
+                    with self.lock:
+                        self.frames.append((time.time(), box, img,
+                                            popups.snapshot()))
+                    grabbed_at, grabbed_t = pos, time.time()
+            except Exception:
+                pass
+            time.sleep(max(0.0, period - (time.time() - start)))
+
+    def before(self, t_click, want_box, click):
+        """Newest buffered frame predating the click. Falls back to the
+        overlap when the frame doesn't fully contain the wanted region —
+        a partial view still answers "did anything appear here?", and
+        dropping the click outright is worse. Returns (crop, popups, box).
+        """
+        with self.lock:
+            frames = list(self.frames)
+        cx, cy = click
+        for ts, box, img, pops in reversed(frames):
+            if ts >= t_click - CLICK_MARGIN_S:
+                continue
+            use = (max(box[0], want_box[0]), max(box[1], want_box[1]),
+                   min(box[2], want_box[2]), min(box[3], want_box[3]))
+            w, h = use[2] - use[0], use[3] - use[1]
+            wanted = ((want_box[2] - want_box[0])
+                      * (want_box[3] - want_box[1])) or 1
+            # the overlap has to include the click itself and enough around it
+            if w <= 0 or h <= 0 or (w * h) / wanted < 0.35:
+                continue
+            if not (use[0] <= cx <= use[2] and use[1] <= cy <= use[3]):
+                continue
+            crop = img.crop((use[0] - box[0], use[1] - box[1],
+                             use[2] - box[0], use[3] - box[1]))
+            return crop, pops, use
+        return None
+
+
+# --- reading the screen -----------------------------------------------------
+
+def ocr(img):
+    """OCR a UI crop. Dark themes read as white-on-black, which tesseract is
+    bad at — invert those first. psm 11 (sparse text) beats the default on
+    interfaces; keep whichever pass finds more."""
+    import pytesseract
+    from PIL import ImageOps
+
+    grey = img.convert("L")
+    if np.asarray(grey).mean() < 128:
+        grey = ImageOps.invert(grey)
+    big = grey.resize((grey.width * 2, grey.height * 2), Image.LANCZOS)
+
+    best = ""
+    for psm in (11, 3):
+        try:
+            t = pytesseract.image_to_string(
+                big, config=f"--psm {psm} --dpi 140").strip()
+        except Exception as e:
+            return f"[ocr failed: {e}]"
+        if len(t) > len(best):
+            best = t
+    return best
+
+
+def active_window():
+    try:
+        wid = subprocess.run(["xdotool", "getactivewindow"],
+                             capture_output=True, text=True,
+                             timeout=3).stdout.strip()
+        if not wid:
+            return "", ""
+        name = subprocess.run(["xdotool", "getwindowname", wid],
+                              capture_output=True, text=True,
+                              timeout=3).stdout.strip()
+        cls = subprocess.run(["xprop", "-id", wid, "WM_CLASS"],
+                             capture_output=True, text=True,
+                             timeout=3).stdout.strip()
+        return name, cls
+    except Exception:
+        return "", ""
+
+
+def credentials():
+    """Every way we know to reach the model, best first. Returns (attempts,
+    errors); an empty attempts list simply means OCR-only mode, not an error."""
+    attempts, errors = [], []
+
+    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not key and KEYFILE.exists():
+        try:
+            key = KEYFILE.read_text().strip()
+        except Exception as e:
+            errors.append(f"{KEYFILE}: {e}")
+    if key:
+        attempts.append({"Content-Type": "application/json",
+                         "x-api-key": key,
+                         "anthropic-version": "2023-06-01"})
+
+    # A Claude Code login also works, and costs subscription credit rather
+    # than API credit — useful when the standalone key has run dry.
+    creds = HOME / ".claude/.credentials.json"
+    if creds.exists():
+        try:
+            tok = json.loads(creds.read_text())["claudeAiOauth"]["accessToken"]
+            attempts.append({"Content-Type": "application/json",
+                             "Authorization": f"Bearer {tok}",
+                             "anthropic-version": "2023-06-01",
+                             "anthropic-beta": "oauth-2025-04-20"})
+        except Exception as e:
+            errors.append(f"claude oauth token: {e}")
+    return attempts, errors
+
+
+def _call(headers, payload):
+    import urllib.request
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages",
+                                 data=json.dumps(payload).encode(),
+                                 headers=headers)
+    with urllib.request.urlopen(req, timeout=45) as r:
+        return json.loads(r.read())["content"][0]["text"].strip()
+
+
+def ask_haiku(img, text, ctx):
+    """Haiku reads the crop. Tries the subscription OAuth token first — the
+    standalone API key is usually out of credit — then falls back to it."""
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    b64 = base64.standard_b64encode(buf.getvalue()).decode()
+
+    detail = (f"Window: {ctx.get('window') or 'unknown'}\n"
+              f"Click point is at ({ctx['rel_x']}, {ctx['rel_y']}) "
+              f"within this crop.\n\n"
+              f"Tesseract OCR of the crop:\n{text or '(no text found)'}")
+
+    payload = {"model": MODEL, "max_tokens": 300, "system": PROMPT,
+               "messages": [{"role": "user", "content": [
+                   {"type": "image", "source": {"type": "base64",
+                                                "media_type": "image/png",
+                                                "data": b64}},
+                   {"type": "text", "text": detail}]}]}
+
+    attempts, errors = credentials()
+    if not attempts:
+        return {"text": "", "error": "no API key — OCR only"}
+
+    for headers in attempts:
+        try:
+            raw = _call(headers, payload)
+        except Exception as e:
+            errors.append(str(e)[:160])
+            continue
+        try:
+            i, j = raw.index("{"), raw.rindex("}") + 1
+            got = json.loads(raw[i:j])
+            return {"text": (got.get("text") or "").strip(),
+                    "reading": (got.get("reading") or "").strip()}
+        except Exception:
+            return {"text": "", "reading": raw}   # model ignored the format
+    return {"text": "", "error": " | ".join(errors) or "no credentials"}
+
+
+# --- output -----------------------------------------------------------------
+
+def trace(row):
+    """Every right-click leaves a line here, fired or not. Without this a
+    click that quietly did nothing is indistinguishable from one that never
+    reached us, which is exactly what 'it works inconsistently' looks like."""
+    try:
+        STATE.mkdir(exist_ok=True)
+        row["ts"] = datetime.now().isoformat(timespec="seconds")
+        with TRACE.open("a") as f:
+            f.write(json.dumps(row) + "\n")
+    except Exception:
+        pass
+
+
+def to_clipboard(data, mime=None):
+    """Own the X clipboard with text, or with a file's bytes if mime is set."""
+    try:
+        cmd = ["xclip", "-selection", "clipboard"]
+        if mime:
+            cmd += ["-t", mime, "-i", data]
+            subprocess.run(cmd, timeout=5)
+        else:
+            subprocess.run(cmd, input=data.encode(), timeout=5)
+        return True
+    except Exception:
+        return False
+
+
+def wrap(text, width=58, lines=3):
+    """Squash text into a few short lines fit for a menu label."""
+    words = " ".join((text or "").split()).split(" ")
+    out, cur = [], ""
+    for w in words:
+        if len(cur) + len(w) + 1 > width:
+            out.append(cur)
+            cur = w
+            if len(out) == lines:
+                break
+        else:
+            cur = f"{cur} {w}".strip()
+    if cur and len(out) < lines:
+        out.append(cur)
+    if not out:
+        return ["(nothing readable here)"]
+    if len(" ".join(words)) > sum(len(o) for o in out):
+        out[-1] += " ..."
+    return out
+
+
+def flash(box, times=2, on_ms=110, off_ms=80):
+    """Blink a translucent panel over the region we just read, so the catch is
+    visible immediately — the menu's reading takes a second or two to land."""
+    import tkinter as tk
+    left, top, right, bottom = box
+    w, h, t = right - left, bottom - top, 5
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        # An outline, not a fill: it marks the region without hiding it, and
+        # unlike a translucent panel it survives having no compositor.
+        bars = []
+        for gx, gy, gw, gh in ((left, top, w, t),
+                               (left, bottom - t, w, t),
+                               (left, top, t, h),
+                               (right - t, top, t, h)):
+            bar = tk.Toplevel(root)
+            bar.overrideredirect(True)
+            bar.attributes("-topmost", True)
+            bar.configure(bg="#8ab4f8")
+            bar.geometry(f"{gw}x{gh}+{gx}+{gy}")
+            bars.append((bar, f"{gw}x{gh}+{gx}+{gy}"))
+        # Leave them mapped on creation. Withdrawing an override-redirect
+        # window before it has ever been mapped can strand it unmapped when
+        # there's no window manager to re-map it.
+        for i in range(times):
+            root.update()
+            time.sleep(on_ms / 1000)
+            for b, _ in bars:
+                b.withdraw()
+            root.update()
+            if i < times - 1:
+                time.sleep(off_ms / 1000)
+                for b, geo in bars:
+                    b.deiconify()
+                    b.geometry(geo)
+    except Exception:
+        pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
+def toast(x, y, msg, ok=True, ms=900):
+    """Confirm an action after the menu has closed. Picking an item makes the
+    menu vanish with nothing to show for it — this is the receipt."""
+    import tkinter as tk
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        win = tk.Toplevel(root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        tk.Label(win, text=msg, font=("DejaVu Sans", 11, "bold"),
+                 bg="#2e7d32" if ok else "#b3261e", fg="white",
+                 padx=14, pady=8).pack()
+        win.update_idletasks()
+        win.geometry(f"+{max(0, x + 12)}+{max(0, y + 12)}")
+        root.update()
+        time.sleep(ms / 1000)
+    except Exception:
+        pass
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
+def show_menu(x, y, text, shot, got, opts):
+    """Pop the context menu the application didn't. `got` is the dict the
+    Haiku thread writes into, so the menu fills in while it's open."""
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    menu = tk.Menu(root, tearoff=0)
+    state = {"done": False, "chose": None, "ok": True}
+
+    def close(what=None, ok=True):
+        state["chose"] = what
+        state["ok"] = ok
+        state["done"] = True
+
+    head_start = 0
+    for line in wrap(text, lines=2):
+        menu.add_command(label=line, state="disabled")
+    menu.add_separator()
+
+    read_start = menu.index("end") + 1
+    for _ in range(3):
+        menu.add_command(label="", state="disabled")
+    menu.add_separator()
+
+    # Raw OCR mangles interfaces ("0.28 mr", "= Line width"), so copy the
+    # model's cleaned transcription when it has landed, OCR until then.
+    # Choosing only records the choice; the copy happens after the menu is
+    # down, so an early click can wait for the cleaned text instead of
+    # silently falling back to mangled OCR.
+    copy_at = menu.index("end") + 1
+    menu.add_command(label="Copy text", command=lambda: close("text"))
+    menu.add_command(label="Copy description",
+                     command=lambda: close("reading"))
+    menu.add_command(label="Copy image", command=lambda: close("image"))
+    menu.add_separator()
+    menu.add_command(label="Dismiss", command=lambda: close(None))
+
+    def status():
+        if got.get("reading"):
+            return wrap(got["reading"])
+        if got.get("error"):
+            return ["(no reading — OCR only)"]
+        return ["reading the screen..."]
+
+    def paint():
+        lines = status()
+        for i in range(3):
+            menu.entryconfigure(read_start + i,
+                                label=lines[i] if i < len(lines) else "")
+        busy = not (got.get("text") or got.get("reading") or got.get("error"))
+        menu.entryconfigure(copy_at,
+                            label="Copy text (cleaning...)" if busy
+                            else "Copy text")
+
+    paint()
+    menu.tk_popup(x, y)
+
+    # Tk unposts the menu *before* it dispatches the chosen entry's command,
+    # so tearing the interpreter down the moment it unmaps loses the click.
+    # Watch for unmap, then keep pumping through a grace window.
+    shown, deadline = "", time.time() + 45
+    seen_mapped, grace_until = False, None
+    while time.time() < deadline:
+        now = got.get("reading", "") or got.get("error", "")
+        if now != shown:
+            shown = now
+            paint()
+        try:
+            root.update()
+            mapped = bool(menu.winfo_ismapped())
+        except Exception:
+            break
+        if state["done"]:
+            break
+        if mapped:
+            seen_mapped = True
+        elif seen_mapped and grace_until is None:
+            grace_until = time.time() + 0.6
+        if grace_until and time.time() > grace_until:
+            break
+        time.sleep(0.03)
+
+    try:
+        menu.unpost()
+        root.destroy()
+    except Exception:
+        pass
+    return state["chose"], state["ok"]
+
+
+def notify(msg):
+    subprocess.Popen(["zenity", "--info", "--title=dead right-click",
+                      f"--text={msg}", "--width=460"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+
+def record(entry, opts):
+    STATE.mkdir(exist_ok=True)
+    with LOG.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+    if not opts["quiet"]:
+        print(f"\n\033[33m● dead right-click\033[0m  "
+              f"({entry['x']},{entry['y']})  {entry['ts']}")
+        if entry["window"]:
+            print(f"  window: {entry['window']}")
+        print(f"  {entry['reading']}")
+        print(f"  shot: {entry['shot']}", flush=True)
+    if opts["notify"]:
+        notify(entry["reading"])
+
+
+# --- the read ---------------------------------------------------------------
+
+def read_region(screen, x, y, popups):
+    """Region to read: tight vertically around the click, but stretched to the
+    full width of the window under the cursor so lines aren't cut mid-word."""
+    box = screen.box_around(x, y, READ_BOX)
+    win = popups.toplevel_at(x, y) if popups else None
+    if not win:
+        return box
+    left, top, right, bottom = box
+    return (max(0, min(left, win[0])), top,
+            min(screen.w, max(right, win[2])), bottom)
+
+
+def do_read(screen, x, y, opts, why="dead right-click", popups=None):
+    STATE.mkdir(exist_ok=True)
+    SHOTS.mkdir(exist_ok=True)
+
+    box = read_region(screen, x, y, popups)
+    crop = screen.grab(box)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    shot = SHOTS / f"{stamp}_{x}x{y}.png"
+    crop.save(shot)
+
+    # Flash first, and let OCR run underneath it — the blink is the receipt,
+    # so it has to land before anything slow starts.
+    held = {}
+    reader = threading.Thread(target=lambda: held.update(t=ocr(crop)),
+                              daemon=True)
+    reader.start()
+    if not opts["no_menu"]:
+        flash(box)
+    reader.join(timeout=20)
+    text = held.get("t", "")
+
+    name, cls = active_window()
+    ctx = {"window": f"{name} [{cls}]" if name else "",
+           "rel_x": x - box[0], "rel_y": y - box[1]}
+
+    # Haiku takes a couple of seconds; the menu should not. Start the call,
+    # put the menu up now on the OCR text, let the reading land into it.
+    got = {}
+    worker = threading.Thread(
+        target=lambda: got.update(ask_haiku(crop, text, ctx)), daemon=True)
+    worker.start()
+
+    chose = None
+    if not opts["no_menu"]:
+        chose, _ = show_menu(x, y, text, str(shot), got, opts)
+        if chose in ("text", "reading"):
+            worker.join(timeout=15)     # she asked for the cleaned version
+        if chose == "text":
+            ok = to_clipboard(got.get("text") or text)
+            toast(x, y, "Copied text" if ok else "Copy failed", ok)
+        elif chose == "reading":
+            body = got.get("reading", "")
+            ok = bool(body) and to_clipboard(body)
+            toast(x, y, "Copied description" if ok
+                  else "No reading to copy", ok)
+        elif chose == "image":
+            ok = to_clipboard(str(shot), "image/png")
+            toast(x, y, "Copied image" if ok else "Copy failed", ok)
+    worker.join(timeout=25)
+
+    entry = {"ts": datetime.now().isoformat(timespec="seconds"),
+             "why": why, "x": x, "y": y, "chose": chose,
+             "window": ctx["window"], "ocr": text,
+             "text": got.get("text", ""),
+             "reading": got.get("reading") or got.get("error", "[timed out]"),
+             "shot": str(shot)}
+    record(entry, opts)
+    return entry
+
+
+# --- the watcher ------------------------------------------------------------
+
+def watch(opts):
+    from Xlib import X, display
+    from Xlib.ext import record as xrecord
+    from Xlib.protocol import rq
+
+    screen = Screen()
+    popups = PopupWatcher(screen.w * screen.h)
+    buf = PreBuffer(screen.w, screen.h)
+    buf.start()
+    clicks = []
+    lock = threading.Lock()
+    wake = threading.Event()
+
+    # Two connections: rec_conn creates AND enables the record context (its
+    # resource ids are only valid on itself), parse_conn is used purely to
+    # decode the event bytes, since rec_conn blocks forever inside enable.
+    rec_conn = display.Display(DISPLAY)
+    parse_conn = display.Display(DISPLAY)
+    if not rec_conn.has_extension("RECORD"):
+        sys.exit("X server has no RECORD extension — cannot watch clicks.")
+
+    def handler(reply):
+        if reply.category != xrecord.FromServer or reply.client_swapped:
+            return
+        if not reply.data or reply.data[0] < 2:
+            return
+        data = reply.data
+        while len(data):
+            ev, data = rq.EventField(None).parse_binary_value(
+                data, parse_conn.display, None, None)
+            if ev.type == X.ButtonPress and ev.detail == 3:
+                with lock:
+                    clicks.append((ev.root_x, ev.root_y, time.time()))
+                wake.set()
+
+    ctx = rec_conn.record_create_context(
+        0, [xrecord.AllClients],
+        [{"core_requests": (0, 0), "core_replies": (0, 0),
+          "ext_requests": (0, 0, 0, 0), "ext_replies": (0, 0, 0, 0),
+          "delivered_events": (0, 0),
+          "device_events": (X.ButtonPress, X.ButtonPress),
+          "errors": (0, 0), "client_started": False, "client_died": False}])
+
+    t = threading.Thread(
+        target=lambda: rec_conn.record_enable_context(ctx, handler),
+        daemon=True)
+    t.start()
+
+    if not opts["quiet"]:
+        print(f"deadclick watching {DISPLAY} — right-clicks that go nowhere "
+              f"get read.\nlog: {LOG}", flush=True)
+
+    last = (0, 0, 0.0)
+    while True:
+        wake.wait(timeout=5.0)      # blocks until a right-click arrives
+        wake.clear()
+        with lock:
+            pending = clicks.pop(0) if clicks else None
+            if pending:
+                clicks.clear()      # only ever handle the newest
+        if not pending:
+            continue
+
+        x, y, when = pending
+        if (abs(x - last[0]) < DEBOUNCE_PX and abs(y - last[1]) < DEBOUNCE_PX
+                and when - last[2] < DEBOUNCE_S):
+            trace({"x": x, "y": y, "verdict": "skipped",
+                   "reason": "debounced"})
+            continue
+
+        why = {"x": x, "y": y}
+        try:
+            dbox = screen.box_around(x, y, DIFF_BOX)
+            pre = buf.before(when, dbox, (x, y))
+            if pre is not None:
+                before, pre_popups, ubox = pre
+                fast = 0.0
+            else:
+                # Nothing buffered fits — she moved and clicked in one motion.
+                # Grab right now instead of dropping the click: we're only a
+                # few ms behind the press, and no menu renders that fast.
+                fast = time.time() - when
+                before, ubox = screen.grab(dbox), dbox
+                pre_popups = popups.snapshot()
+
+            time.sleep(SETTLE_MS / 1000)
+            mid = screen.grab(ubox)
+            time.sleep((CONFIRM_MS - SETTLE_MS) / 1000)
+            after = screen.grab(ubox)
+            post_popups = popups.snapshot()
+
+            moved = max(changed_fraction(before, mid),
+                        changed_fraction(before, after))
+            new_popup = bool(set(post_popups) - set(pre_popups))
+            at_cursor = anchored_at(post_popups, x, y)
+            dead = moved < DIFF_THRESHOLD and not new_popup and not at_cursor
+
+            trace(dict(why, verdict="dead" if dead else "live",
+                       moved=round(moved, 5), new_popup=new_popup,
+                       at_cursor=at_cursor, partial=(ubox != dbox),
+                       fast_ms=round(fast * 1000, 1)))
+            if dead:
+                last = (x, y, when)
+                do_read(screen, x, y, opts, popups=popups)
+            with lock:
+                clicks.clear()      # drop anything queued while we looked
+        except Exception as e:
+            trace(dict(why, verdict="error", reason=str(e)[:200]))
+            if not opts["quiet"]:
+                print(f"[deadclick] {e}", file=sys.stderr, flush=True)
+
+
+# --- cli --------------------------------------------------------------------
+
+SERVICE = """[Unit]
+Description=deadclick — read the screen when a right-click goes nowhere
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=DISPLAY={display}
+{xauth}ExecStart={python} {exe} watch --quiet
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def install():
+    unit = HOME / ".config/systemd/user/deadclick.service"
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    # systemd gets a bare PATH, so the shebang would pick the system python —
+    # which doesn't have mss/Xlib. Pin the interpreter running right now.
+    xauth = os.environ.get("XAUTHORITY", "")
+    unit.write_text(SERVICE.format(
+        display=DISPLAY, python=sys.executable,
+        xauth=f"Environment=XAUTHORITY={xauth}\n" if xauth else "",
+        exe=os.path.abspath(sys.argv[0])))
+    subprocess.run(["systemctl", "--user", "daemon-reload"])
+    subprocess.run(["systemctl", "--user", "enable", "--now",
+                    "deadclick.service"])
+    print(f"installed {unit}")
+    subprocess.run(["systemctl", "--user", "--no-pager",
+                    "status", "deadclick.service"])
+
+
+def doctor():
+    """Check everything deadclick needs and say plainly what is missing."""
+    ok = True
+
+    def line(good, name, detail=""):
+        nonlocal ok
+        ok = ok and (good is not False)
+        mark = {True: "  ok", False: "FAIL", None: "note"}[good]
+        print(f"[{mark}] {name}" + (f" — {detail}" if detail else ""))
+
+    print(f"deadclick doctor  (DISPLAY={DISPLAY})\n")
+
+    for mod, why in (("Xlib", "python-xlib"), ("mss", "mss"),
+                     ("PIL", "pillow"), ("numpy", "numpy"),
+                     ("pytesseract", "pytesseract"), ("tkinter", "python3-tk")):
+        try:
+            __import__(mod)
+            line(True, f"python: {mod}")
+        except Exception:
+            line(False, f"python: {mod}", f"missing — install {why}")
+
+    for exe, why in (("tesseract", "tesseract-ocr — the OCR engine"),
+                     ("xclip", "xclip — clipboard writes"),
+                     ("xdotool", "xdotool — pointer position")):
+        found = subprocess.run(["which", exe], capture_output=True).returncode
+        line(found == 0, f"binary: {exe}", "" if found == 0 else f"missing — {why}")
+
+    try:
+        from Xlib import display
+        d = display.Display(DISPLAY)
+        line(True, f"X display {DISPLAY}",
+             f"{d.screen().width_in_pixels}x{d.screen().height_in_pixels}")
+        line(bool(d.query_extension("RECORD")), "X extension: RECORD",
+             "" if d.query_extension("RECORD")
+             else "absent — cannot watch clicks (Wayland?)")
+    except Exception as e:
+        line(False, f"X display {DISPLAY}", f"cannot open — {e}")
+
+    if os.environ.get("WAYLAND_DISPLAY"):
+        line(None, "Wayland detected",
+             "deadclick is X11-only; run under Xorg or XWayland")
+
+    attempts, errors = credentials()
+    if attempts:
+        line(True, "model access", f"{len(attempts)} credential(s) available")
+    else:
+        line(None, "model access",
+             "none found — OCR-only mode. Set ANTHROPIC_API_KEY for readings")
+    for e in errors:
+        line(None, "credential note", e)
+
+    print("\n" + ("ready" if ok else "some checks failed — see above"))
+    return 0 if ok else 1
+
+
+def show_last(n):
+    if not LOG.exists():
+        print("nothing logged yet")
+        return
+    lines = [l for l in LOG.read_text().splitlines() if l.strip()][-n:]
+    for l in lines:
+        e = json.loads(l)
+        print(f"\n\033[33m●\033[0m {e['ts']}  ({e['x']},{e['y']})")
+        if e.get("window"):
+            print(f"  window: {e['window']}")
+        print(f"  {e['reading']}")
+        print(f"  shot: {e['shot']}")
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    flags = {a for a in sys.argv[1:] if a.startswith("-")}
+    opts = {"notify": "--notify" in flags,
+            "quiet": "--quiet" in flags,
+            "no_menu": "--no-menu" in flags}
+    cmd = args[0] if args else "watch"
+
+    if cmd == "watch":
+        watch(opts)
+    elif cmd == "last":
+        show_last(int(args[1]) if len(args) > 1 else 5)
+    elif cmd == "test":
+        pos = subprocess.run(["xdotool", "getmouselocation", "--shell"],
+                             capture_output=True, text=True).stdout
+        d = dict(l.split("=", 1) for l in pos.strip().splitlines())
+        x, y = int(d["X"]), int(d["Y"])
+        print(f"reading at cursor ({x},{y})...", flush=True)
+        screen = Screen()
+        do_read(screen, x, y, opts, why="manual test",
+                popups=PopupWatcher(screen.w * screen.h))
+    elif cmd == "doctor":
+        sys.exit(doctor())
+    elif cmd == "install":
+        install()
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()
